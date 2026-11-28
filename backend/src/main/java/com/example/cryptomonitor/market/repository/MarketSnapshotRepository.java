@@ -5,32 +5,38 @@ import com.example.cryptomonitor.market.entity.MarketSnapshot;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.data.jpa.repository.QueryHints;
+import jakarta.persistence.QueryHint;
 import java.util.List;
 import java.time.Instant;
 import org.springframework.data.domain.Pageable;
 
-/** 観測の保存を担当。参照API向け検索は機能③で追加する。 */
+/** 観測の保存と、参照API向けの最新・期間検索を担当する。 */
 public interface MarketSnapshotRepository extends JpaRepository<MarketSnapshot, Long> {
     /**
-     * 同じ市場に自分より新しい観測がない行を返す。同時刻はIDで一意に決める。
+     * 市場ごとに時刻・ID降順の順位を付け、先頭だけを返す。全行に対する相関検索を避ける。
+     * Hibernate 6の派生テーブルとウィンドウ関数を使用する（実行DBはMySQL 8.4）。
      * 履歴はfetch joinで同時取得し、DTO変換時の追加SELECTを防ぐ。SUCCESS条件は付けない。
+     * 検索の実行時間にも上限を設ける。接続プールの借用待ち時間とは別の制御。
      */
     @Query("""
         select marketSnapshot from MarketSnapshot marketSnapshot
         join fetch marketSnapshot.collectionRun collectionRun
-        where (:exchange is null or collectionRun.exchange = :exchange)
-          and (:symbol is null or collectionRun.symbol = :symbol)
-          and not exists (
-              select newerSnapshot.id from MarketSnapshot newerSnapshot
-              join newerSnapshot.collectionRun newerCollectionRun
-              where newerCollectionRun.exchange = collectionRun.exchange
-                and newerCollectionRun.symbol = collectionRun.symbol
-                and (newerSnapshot.observedAt > marketSnapshot.observedAt
-                    or (newerSnapshot.observedAt = marketSnapshot.observedAt
-                        and newerSnapshot.id > marketSnapshot.id))
-          )
+        join (
+            select candidateSnapshot.id as snapshotId,
+                   row_number() over (
+                       partition by candidateRun.exchange, candidateRun.symbol
+                       order by candidateSnapshot.observedAt desc, candidateSnapshot.id desc
+                   ) as marketRank
+            from MarketSnapshot candidateSnapshot
+            join candidateSnapshot.collectionRun candidateRun
+            where (:exchange is null or candidateRun.exchange = :exchange)
+              and (:symbol is null or candidateRun.symbol = :symbol)
+        ) rankedSnapshot on rankedSnapshot.snapshotId = marketSnapshot.id
+                         and rankedSnapshot.marketRank = 1
         order by collectionRun.exchange asc, collectionRun.symbol asc
         """)
+    @QueryHints(@QueryHint(name = "jakarta.persistence.query.timeout", value = "5000"))
     List<MarketSnapshot> findLatestByMarket(@Param("exchange") String exchange, @Param("symbol") String symbol);
 
     /** 最新側から上限+1件だけ読む。ManyToOneのfetch joinでありコレクションのページングではない。 */

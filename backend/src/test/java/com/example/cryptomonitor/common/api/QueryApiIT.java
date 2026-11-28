@@ -38,18 +38,36 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * 試験区分：機能CのDB/API結合確認。実MySQL・Flyway・JPA・検索Service・Controllerを使う。
  * 実行：Docker Desktop起動後、mvnw.cmd -Pmysql-it verify。専用query_api_testをクラス単位で作成・破棄する。
  * 各ケース前に専用DBだけを初期化。Clientはモックで、実Coinbase・開発DBは使わない。
- * 未保証：ブラウザST、実接続断の故障注入、負荷性能は対象外。コメント/Sourceを個別ケース仕様とする。
+ * 最新検索は2万件の蓄積データで回帰確認する。本番負荷・同時接続数の性能保証ではない。
+ * 未保証：ブラウザST、実接続断の故障注入、本番環境の負荷性能。コメント/Sourceを個別ケース仕様とする。
  */
 @DisplayName("機能C / 実MySQL結合：最新・履歴検索とAPI連携")
-@SpringBootTest(properties = "spring.jpa.properties.hibernate.generate_statistics=true")
+@SpringBootTest(properties = {
+        "spring.jpa.properties.hibernate.generate_statistics=true",
+        "spring.jpa.properties.hibernate.session_factory.statement_inspector="
+                + "com.example.cryptomonitor.common.api.QueryApiIT$LatestQueryStatementInspector"
+})
 @AutoConfigureMockMvc
 @ActiveProfiles("mysql-it")
 @Testcontainers
 class QueryApiIT {
+    /** 実際にHibernateが発行した最新検索SQLを、専用DBでの実行計画確認に使う。 */
+    public static class LatestQueryStatementInspector implements org.hibernate.resource.jdbc.spi.StatementInspector {
+        static String latestQuerySql;
+
+        @Override
+        public String inspect(String sql) {
+            if (sql.startsWith("select ") && sql.contains("row_number() over")) {
+                latestQuerySql = sql;
+            }
+            return sql;
+        }
+    }
     @Container
     static final MySQLContainer<?> MYSQL_CONTAINER = new MySQLContainer<>("mysql:8.4.13")
             .withDatabaseName("query_api_test").withUsername("test_app").withPassword("test_only_password")
-            .withUrlParam("connectionTimeZone", "UTC").withUrlParam("forceConnectionTimeZoneToSession", "true");
+            .withUrlParam("connectionTimeZone", "UTC").withUrlParam("forceConnectionTimeZoneToSession", "true")
+            .withUrlParam("rewriteBatchedStatements", "true");
 
     /** コンテナの接続先だけを登録し、localの.envや開発用3306への依存を防ぐ。 */
     @DynamicPropertySource
@@ -222,6 +240,56 @@ class QueryApiIT {
         assertEquals(3, latestQuoteQueryService.findLatestQuotes(null, null).items().size());
         assertEquals(1, statistics.getPrepareStatementCount());
         assertEquals(0, statistics.getEntityFetchCount());
+    }
+
+    /**
+     * 観点：C-DB-13。前提：BTCの2万観測（同時刻2件ずつ）と別市場2組。
+     * 操作：全市場の最新検索を3回。期待：各回5秒以内、時刻・IDで正しく3市場を選択、SQL1回・追加fetch0。
+     * 大量のINSERTは専用DBへのバッチSQLで準備し、準備時間を検索計測へ含めない。
+     * 5秒は回帰検出の上限であり、本番の応答時間や全履歴件数での性能を保証しない。
+     */
+    @Test @DisplayName("C-DB-13：2万観測の最新検索を繰り返しても接続を長時間占有しない")
+    void queriesLatestWithAccumulatedObservations() {
+        prepareThreeMarkets();
+        int observationCount = 20_000;
+        long firstRunId = 1_000_000L;
+        var observationIndexes = IntStream.range(0, observationCount).boxed().toList();
+        jdbcTemplate.batchUpdate("""
+                insert into collection_runs(id,exchange,symbol,status,started_at)
+                values(?,'COINBASE_EXCHANGE','BTC-USD','SUCCESS',?)
+                """, observationIndexes, 1000, (statement, observationIndex) -> {
+            statement.setLong(1, firstRunId + observationIndex);
+            statement.setTimestamp(2, Timestamp.from(BASE_OBSERVED_AT.plusSeconds(observationIndex / 2)));
+        });
+        jdbcTemplate.update("""
+                insert into market_snapshots(id,run_id,bid_price,bid_size,ask_price,ask_size,observed_at)
+                select id,id,100.1,0.000000000001,101.2,1,started_at
+                from collection_runs where id >= ? and id < ?
+                """, firstRunId, firstRunId + observationCount);
+        var statistics = entityManagerFactory.unwrap(SessionFactory.class).getStatistics();
+        for (int searchIndex = 0; searchIndex < 3; searchIndex++) {
+            statistics.clear();
+            long startedNanos = System.nanoTime();
+            var latestItems = assertTimeout(java.time.Duration.ofSeconds(5),
+                    () -> latestQuoteQueryService.findLatestQuotes(null, null).items());
+            System.out.printf("C-DB-13: observations=%d search=%d elapsedMs=%d%n", observationCount,
+                    searchIndex + 1, (System.nanoTime() - startedNanos) / 1_000_000);
+            assertEquals(3, latestItems.size());
+            assertEquals(Long.toString(firstRunId + observationCount - 1), latestItems.getFirst().id());
+            assertEquals(BASE_OBSERVED_AT.plusSeconds((observationCount - 1) / 2), latestItems.getFirst().observedAt());
+            assertEquals("100.100000000000", latestItems.getFirst().bidPrice());
+            assertEquals("0.000000000001", latestItems.getFirst().bidSize());
+            assertEquals(1, statistics.getPrepareStatementCount());
+            assertEquals(0, statistics.getEntityFetchCount());
+        }
+        // 最新以外の参照にも接続を返せることを確認する。
+        assertEquals(100, collectionRunQueryService.findCollectionRuns(null, null, "100").items().size());
+        // 別のSQL例ではなく、JPAから実際に発行されたSQLの計画を記録する。
+        assertNotNull(LatestQueryStatementInspector.latestQuerySql);
+        String executionPlan = jdbcTemplate.queryForObject(
+                "EXPLAIN FORMAT=JSON " + LatestQueryStatementInspector.latestQuerySql,
+                String.class, null, null, null, null);
+        System.out.println("C-DB-13 EXPLAIN: " + executionPlan);
     }
 
     /** 観点：C-DB-12。前提：全5状態の履歴とTIMEOUT理由。操作：実HTTP処理をMockMvcで呼ぶ。期待：5件・UTC文字列・FAILED説明。 */
